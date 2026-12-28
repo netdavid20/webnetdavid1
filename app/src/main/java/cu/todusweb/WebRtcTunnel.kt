@@ -3,6 +3,9 @@ package cu.todusweb
 import android.content.Context
 import android.util.Log
 import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -29,14 +32,20 @@ class WebRtcTunnel(
 ) {
     companion object {
         private const val TAG = "WebRtcTunnel"
-        private var initialized = false
+        @Volatile private var initialized = false
+        @Volatile private var eglBase: EglBase? = null
+
         fun initOnce(ctx: Context) {
             if (initialized) return
-            initialized = true
-            PeerConnectionFactory.initialize(
-                PeerConnectionFactory.InitializationOptions.builder(ctx.applicationContext)
-                    .createInitializer()
-            )
+            synchronized(this) {
+                if (initialized) return
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(ctx.applicationContext)
+                        .createInitializationOptions()
+                )
+                eglBase = EglBase.create()
+                initialized = true
+            }
         }
     }
 
@@ -48,7 +57,11 @@ class WebRtcTunnel(
 
     fun createOffer(turn: TurnCreds): String {
         initOnce(context)
-        factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
+        val egl = eglBase
+        factory = PeerConnectionFactory.builder()
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl?.eglBaseContext))
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl?.eglBaseContext, true, true))
+            .createPeerConnectionFactory()
 
         val iceServers = turn.uris.map { uri ->
             PeerConnection.IceServer.builder(uri)
