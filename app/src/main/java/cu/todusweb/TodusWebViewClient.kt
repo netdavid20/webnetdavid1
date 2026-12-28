@@ -8,7 +8,12 @@ import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.URI
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class TodusWebViewClient(
     private val muxProvider: () -> TcpMux?,
@@ -16,6 +21,12 @@ class TodusWebViewClient(
 ) : WebViewClient() {
 
     companion object { private const val TAG = "TodusWebViewClient" }
+
+    private val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+        override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+    })
 
     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
         if (request == null) return null
@@ -35,9 +46,8 @@ class TodusWebViewClient(
             proxyRequest(mux, url, method, request.requestHeaders ?: emptyMap())
         } catch (e: Exception) {
             Log.e(TAG, "proxyRequest error", e)
-            WebResourceResponse("text/plain", "utf-8",
-                502, "Bad Gateway", emptyMap(),
-                ByteArrayInputStream("Error: ${e.message}".toByteArray()))
+            log("❌ ${e.message}")
+            errorResp(502, "Error: ${e.message}")
         }
     }
 
@@ -50,34 +60,63 @@ class TodusWebViewClient(
         val uri = URI(url)
         val scheme = uri.scheme ?: "https"
         val host = uri.host ?: return errorResp(400, "Bad host")
-        val port = if (uri.port != -1) uri.port else if (scheme == "https") 443 else 80
+        val isHttps = scheme.equals("https", true)
+        val port = if (uri.port != -1) uri.port else if (isHttps) 443 else 80
         val path = (uri.rawPath ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
 
+        // 1. Abrir stream TCP al host:port via túnel
         val stream = mux.open("$host:$port")
         if (!stream.waitOpened(15000)) {
             return errorResp(504, "Túnel timeout $host:$port")
         }
 
+        // 2. Si es HTTPS, envolver el stream en TLS
+        val rawIn = stream.inputStream()
+        val rawOut = stream.outputStream()
+
+        val (finalIn, finalOut) = if (isHttps) {
+            try {
+                val sslCtx = SSLContext.getInstance("TLS")
+                sslCtx.init(null, trustAll, null)
+                val sslSocket = sslCtx.socketFactory.createSocket(rawIn, rawOut) as SSLSocket
+                sslSocket.startHandshake()
+                Pair(sslSocket.inputStream, sslSocket.outputStream)
+            } catch (e: Exception) {
+                log("❌ TLS handshake $host: ${e.message}")
+                mux.close(stream.id)
+                return errorResp(502, "TLS error: ${e.message}")
+            }
+        } else {
+            Pair(rawIn, rawOut)
+        }
+
+        // 3. Construir petición HTTP
         val reqBuilder = StringBuilder()
         reqBuilder.append("$method $path HTTP/1.1\r\n")
         reqBuilder.append("Host: $host\r\n")
         reqBuilder.append("Connection: close\r\n")
-        reqBuilder.append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36\r\n")
-        reqBuilder.append("Accept: */*\r\n")
+        reqBuilder.append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\r\n")
+        reqBuilder.append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n")
+        reqBuilder.append("Accept-Language: es-ES,es;q=0.9,en;q=0.8\r\n")
+        reqBuilder.append("Accept-Encoding: gzip, deflate\r\n")
+
         for ((k, v) in headers) {
             if (k.equals("host", true) || k.equals("connection", true) ||
-                k.equals("accept-encoding", true) || k.equals("content-length", true)) continue
+                k.equals("accept-encoding", true) || k.equals("content-length", true) ||
+                k.equals("user-agent", true)) continue
             reqBuilder.append("$k: $v\r\n")
         }
         reqBuilder.append("\r\n")
 
-        mux.write(stream.id, reqBuilder.toString().toByteArray())
+        finalOut.write(reqBuilder.toString().toByteArray())
+        finalOut.flush()
 
-        val input = stream.inputStream()
-        val responseBytes = readHttpResponse(input)
-        mux.close(stream.id)
+        // 4. Leer respuesta
+        val responseBytes = readHttpResponse(finalIn)
+        try { mux.close(stream.id) } catch (_: Exception) {}
 
-        return parseHttpResponse(responseBytes)
+        // 5. Parsear y devolver
+        return parseHttpResponse(responseBytes, isHttps)
     }
 
     private fun readHttpResponse(input: InputStream): ByteArray {
@@ -88,6 +127,7 @@ class TodusWebViewClient(
                 val n = input.read(buf)
                 if (n <= 0) break
                 out.write(buf, 0, n)
+
                 val s = out.toByteArray().toString(Charsets.ISO_8859_1)
                 if (s.contains("\r\n\r\n")) {
                     val headerEnd = s.indexOf("\r\n\r\n") + 4
@@ -98,7 +138,7 @@ class TodusWebViewClient(
                         if (body.toByteArray().size >= cl) break
                     } else if (s.contains("Transfer-Encoding: chunked", true)) {
                         if (body.endsWith("0\r\n\r\n")) break
-                    } else if (body.contains("</html>", true) || body.length > 1024 * 1024) {
+                    } else if (body.contains("</html>", true) || body.length > 2 * 1024 * 1024) {
                         break
                     }
                 }
@@ -107,14 +147,13 @@ class TodusWebViewClient(
         return out.toByteArray()
     }
 
-    private fun parseHttpResponse(raw: ByteArray): WebResourceResponse {
+    private fun parseHttpResponse(raw: ByteArray, isHttps: Boolean): WebResourceResponse {
         val text = String(raw, Charsets.ISO_8859_1)
         val headerEnd = text.indexOf("\r\n\r\n")
-        if (headerEnd < 0) {
-            return errorResp(502, "Sin headers HTTP")
-        }
+        if (headerEnd < 0) return errorResp(502, "Sin headers HTTP")
+
         val headerPart = text.substring(0, headerEnd)
-        val bodyPart = text.substring(headerEnd + 4).toByteArray(Charsets.ISO_8859_1)
+        val bodyPart = raw.copyOfRange(headerEnd + 4, raw.size)
 
         val lines = headerPart.split("\r\n")
         val statusLine = lines.firstOrNull() ?: "HTTP/1.1 200 OK"
@@ -153,16 +192,13 @@ class TodusWebViewClient(
         }
 
         var finalBody = bodyPart
-        if (chunked) {
-            finalBody = dechunk(bodyPart)
-        }
+        if (chunked) finalBody = dechunk(finalBody)
 
-        if (contentEncoding?.lowercase() == "gzip") {
-            try {
+        when (contentEncoding?.lowercase()) {
+            "gzip" -> try {
                 finalBody = java.util.zip.GZIPInputStream(ByteArrayInputStream(finalBody)).readBytes()
             } catch (_: Exception) {}
-        } else if (contentEncoding?.lowercase() == "deflate") {
-            try {
+            "deflate" -> try {
                 finalBody = java.util.zip.InflaterInputStream(ByteArrayInputStream(finalBody)).readBytes()
             } catch (_: Exception) {}
         }
@@ -201,15 +237,9 @@ class TodusWebViewClient(
     }
 
     private fun reasonPhrase(code: Int): String = when (code) {
-        200 -> "OK"
-        301 -> "Moved Permanently"
-        302 -> "Found"
-        400 -> "Bad Request"
-        403 -> "Forbidden"
-        404 -> "Not Found"
-        500 -> "Internal Server Error"
-        502 -> "Bad Gateway"
-        504 -> "Gateway Timeout"
+        200 -> "OK"; 301 -> "Moved Permanently"; 302 -> "Found"
+        400 -> "Bad Request"; 403 -> "Forbidden"; 404 -> "Not Found"
+        500 -> "Internal Server Error"; 502 -> "Bad Gateway"; 504 -> "Gateway Timeout"
         else -> "OK"
     }
 
