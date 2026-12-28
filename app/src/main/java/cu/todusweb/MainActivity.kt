@@ -19,6 +19,10 @@ import androidx.appcompat.app.AppCompatActivity
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
@@ -31,6 +35,12 @@ class MainActivity : AppCompatActivity() {
     private val logListener: (String) -> Unit = { msg ->
         runOnUiThread { logView.append("$msg\n") }
     }
+
+    private val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+        override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+    })
 
     companion object {
         const val PREFS = "todus_web"
@@ -199,13 +209,11 @@ class MainActivity : AppCompatActivity() {
                 val rawIn = stream.inputStream()
                 val rawOut = stream.outputStream()
                 val (finalIn, finalOut) = if (isHttps) {
-                    val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS")
-                    sslCtx.init(null, arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-                        override fun checkClientTrusted(c: Array<java.security.cert.X509Certificate>, a: String) {}
-                        override fun checkServerTrusted(c: Array<java.security.cert.X509Certificate>, a: String) {}
-                        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
-                    }), null)
-                    val sslSocket = sslCtx.socketFactory.createSocket(rawIn, rawOut) as javax.net.ssl.SSLSocket
+                    val sslCtx = SSLContext.getInstance("TLS")
+                    sslCtx.init(null, trustAll, null)
+                    val sslSocket = sslCtx.socketFactory.createSocket(
+                        rawIn, rawOut, host, port, true
+                    ) as SSLSocket
                     sslSocket.startHandshake()
                     Pair(sslSocket.inputStream, sslSocket.outputStream)
                 } else Pair(rawIn, rawOut)
