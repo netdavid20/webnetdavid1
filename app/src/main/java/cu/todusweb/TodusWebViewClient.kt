@@ -8,8 +8,8 @@ import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.io.OutputStream
 import java.net.URI
+import java.net.Socket
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
@@ -64,13 +64,11 @@ class TodusWebViewClient(
         val port = if (uri.port != -1) uri.port else if (isHttps) 443 else 80
         val path = (uri.rawPath ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
 
-        // 1. Abrir stream TCP al host:port via túnel
         val stream = mux.open("$host:$port")
         if (!stream.waitOpened(15000)) {
             return errorResp(504, "Túnel timeout $host:$port")
         }
 
-        // 2. Si es HTTPS, envolver el stream en TLS
         val rawIn = stream.inputStream()
         val rawOut = stream.outputStream()
 
@@ -78,7 +76,16 @@ class TodusWebViewClient(
             try {
                 val sslCtx = SSLContext.getInstance("TLS")
                 sslCtx.init(null, trustAll, null)
-                val sslSocket = sslCtx.socketFactory.createSocket(rawIn, rawOut) as SSLSocket
+                // Crear un Socket "falso" usando PipedInputStream/PipedOutputStream
+                val fakeSocket = object : Socket() {}
+                val sslSocket = sslCtx.socketFactory.createSocket(
+                    rawIn as InputStream,
+                    rawOut as java.io.OutputStream,
+                    host,
+                    port,
+                    true
+                ) as SSLSocket
+                // Nota: createSocket(InputStream, OutputStream, host, port, autoClose) es de SSLSocketFactory
                 sslSocket.startHandshake()
                 Pair(sslSocket.inputStream, sslSocket.outputStream)
             } catch (e: Exception) {
@@ -90,7 +97,6 @@ class TodusWebViewClient(
             Pair(rawIn, rawOut)
         }
 
-        // 3. Construir petición HTTP
         val reqBuilder = StringBuilder()
         reqBuilder.append("$method $path HTTP/1.1\r\n")
         reqBuilder.append("Host: $host\r\n")
@@ -111,11 +117,9 @@ class TodusWebViewClient(
         finalOut.write(reqBuilder.toString().toByteArray())
         finalOut.flush()
 
-        // 4. Leer respuesta
         val responseBytes = readHttpResponse(finalIn)
         try { mux.close(stream.id) } catch (_: Exception) {}
 
-        // 5. Parsear y devolver
         return parseHttpResponse(responseBytes, isHttps)
     }
 
@@ -127,7 +131,6 @@ class TodusWebViewClient(
                 val n = input.read(buf)
                 if (n <= 0) break
                 out.write(buf, 0, n)
-
                 val s = out.toByteArray().toString(Charsets.ISO_8859_1)
                 if (s.contains("\r\n\r\n")) {
                     val headerEnd = s.indexOf("\r\n\r\n") + 4
@@ -230,8 +233,8 @@ class TodusWebViewClient(
         return WebResourceResponse(
             "text/html", "utf-8", code, reasonPhrase(code),
             emptyMap(), ByteArrayInputStream(
-                "<html><body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>" +
-                "<h2>$code ${reasonPhrase(code)}</h2><p>$msg</p></body></html>".toByteArray()
+                ("<html><body style='background:#111;color:#eee;font-family:sans-serif;padding:20px'>" +
+                "<h2>$code ${reasonPhrase(code)}</h2><p>$msg</p></body></html>").toByteArray(Charsets.UTF_8)
             )
         )
     }
