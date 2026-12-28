@@ -63,11 +63,13 @@ class Signaling(
                 }
                 log("✅ ACCEPT: server=$srv")
 
-                val t = WebRtcTunnel(
+                // Declarar var t antes del lambda para que sea accesible
+                var t: WebRtcTunnel? = null
+                t = WebRtcTunnel(
                     context = context,
                     onOpen = {
                         log("✅ DataChannel ABIERTO")
-                        val m = TcpMux { frame -> t.sendFrame(frame) }
+                        val m = TcpMux { frame -> t?.sendFrame(frame) ?: false }
                         mux = m
                         onTunnelReady(m)
                     },
